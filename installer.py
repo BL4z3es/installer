@@ -160,12 +160,26 @@ def is_package_not_found_output(output_text):
     )
 
 
+def running_in_ci():
+    """True on CI services (GitHub Actions, GitLab, ... set CI), where nobody can answer."""
+    return os.getenv("CI", "").strip().lower() not in ("", "0", "false", "no")
+
+
 def prompt_for_package_name(failed_name):
+    """Ask for a pip package name. Returns None when nobody can answer (CI, closed input)."""
     normalized_name = normalize_package_name(failed_name)
+    if running_in_ci():
+        cli_error(f"Unable to resolve {failed_name}; not asking for a package name in CI.")
+        return None
     print(stylize(f"[INPUT] Unable to resolve {failed_name}", YELLOW, bold=True))
     print(stylize(f"[INPUT] Suggested pip package: {normalized_name}", CYAN, bold=True))
     print(stylize("[INPUT] Enter a pip package name to install, or press Enter to accept the suggested name.", WHITE))
-    user_value = input("Package name: ").strip()
+    try:
+        user_value = input("Package name: ").strip()
+    except EOFError:
+        print()
+        cli_error(f"Unable to resolve {failed_name}, and no answer could be read.")
+        return None
     if user_value:
         return user_value
     return normalized_name
@@ -208,8 +222,13 @@ def run_pip_install_requirements(python_executable=None):
 def install_package_with_user_retry(package_name, python_executable=None):
     current_name = normalize_package_name(package_name)
     python_executable = python_executable or get_venv_python_executable()
+    tried_names = set()
 
     while True:
+        if current_name in tried_names:
+            cli_error(f"{stylize(current_name, CYAN, bold=True)} was already tried and not found. Stopping.")
+            return None
+        tried_names.add(current_name)
         cli_step(f"Installing package {stylize(current_name, CYAN, bold=True)}")
         success, output_text = run_pip_install(current_name, python_executable)
 
@@ -220,6 +239,8 @@ def install_package_with_user_retry(package_name, python_executable=None):
         if is_package_not_found_output(output_text):
             cli_warn(f"Package {stylize(current_name, CYAN, bold=True)} was not found")
             current_name = prompt_for_package_name(current_name)
+            if current_name is None:
+                return None
             continue
 
         cli_error(f"Failed to install {stylize(current_name, CYAN, bold=True)}")
@@ -304,40 +325,48 @@ def install_packages_from_requirements():
 
 def try_run():
     """
-    Attempts running main.py and recognizes Exceptions. If "module not found" is raised, it returns the name of package
+    Runs main.py to validate the setup. Returns ("ok", None), ("missing", module name)
+    when a module is missing, or ("error", None) when main.py fails for another reason.
+    Without a main.py there is nothing to validate: ("ok", None).
     """
+    if not os.path.exists("main.py"):
+        cli_warn("No main.py in this folder; skipping the validation run.")
+        return "ok", None
     try:
         cli_step("Validating project by running main.py")
         result = subprocess.run([get_local_venv_python_executable(), "main.py"], capture_output=True, text=True)
 
         if result.returncode == 0:
             cli_ok("main.py completed successfully.")
-            return None
+            return "ok", None
 
         combined_output = (result.stdout or "") + "\n" + (result.stderr or "")
         package_name = parse_missing_module_from_output(combined_output)
 
         if package_name:
             cli_warn(f"Missing module detected: {package_name}")
-            return package_name
+            return "missing", package_name
 
         cli_error("Error occurred while running main.py")
         if result.stdout:
             print(result.stdout)
         if result.stderr:
             print(result.stderr)
+        return "error", None
     except Exception as e:
         cli_error(f"Unexpected error occurred: {e}")
-        return None
+        return "error", None
 
 def package_missing():
     """
-    Checks if any package is missing by attempting to run main.py.
-    If a package is missing, it returns the name of the missing package.
+    Runs main.py. Returns (True, module) if a module is missing, (False, None) if
+    main.py ran, and (None, None) if main.py failed for another reason.
     """
-    missing_package = try_run()
-    if missing_package:
+    status, missing_package = try_run()
+    if status == "missing":
         return True, missing_package
+    if status == "error":
+        return None, None
     return False, None
 
 def install_dotenv():
@@ -379,19 +408,27 @@ def create_env():
 def check_activation_script_exists(venv_path):
     return os.path.exists(os.path.join(venv_path, "Scripts", "activate.bat")) or os.path.exists(os.path.join(venv_path, "bin", "activate"))
 
+def write_dotenv_key(dotenv_path, key, value):
+    """Set KEY=value in the .env file: replace an existing KEY line, keep every other line."""
+    lines = []
+    if os.path.exists(dotenv_path):
+        # surrogateescape: lines written by older versions in the Windows code page
+        # (e.g. cp1254) are kept byte-for-byte instead of crashing the decode
+        with open(dotenv_path, "r", encoding="utf-8", errors="surrogateescape") as existing_file:
+            lines = existing_file.read().splitlines()
+    kept = [line for line in lines if not line.startswith(f"{key}=")]
+    kept.append(f"{key}={value}")
+    with open(dotenv_path, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write("\n".join(kept) + "\n")
+
+
 def add_env_to_dotenv(venv_path):
     """
     Adds the virtual environment path to a .env file in the current directory.
     """
     dotenv_path = os.path.join(locate_dir(), ".env")
     cli_step("Writing VIRTUAL_ENV to .env")
-    with open(dotenv_path, "a") as f:
-        if os.path.exists(dotenv_path) and os.path.getsize(dotenv_path) > 0:
-            with open(dotenv_path, "rb") as existing_file:
-                existing_file.seek(-1, os.SEEK_END)
-                if existing_file.read(1) not in {b"\n", b"\r"}:
-                    f.write("\n")
-        f.write(f"VIRTUAL_ENV={venv_path}\n")
+    write_dotenv_key(dotenv_path, "VIRTUAL_ENV", venv_path)
     cli_ok("VIRTUAL_ENV saved.")
 
 def identify_activate_script_path(venv_path):
@@ -420,13 +457,7 @@ def add_activate_script_to_dotenv(venv_path):
     activate_script_path = identify_activate_script_path(venv_path)
     dotenv_path = os.path.join(locate_dir(), ".env")
     cli_step("Writing ACTIVATE_SCRIPT to .env")
-    with open(dotenv_path, "a") as f:
-        if os.path.exists(dotenv_path) and os.path.getsize(dotenv_path) > 0:
-            with open(dotenv_path, "rb") as existing_file:
-                existing_file.seek(-1, os.SEEK_END)
-                if existing_file.read(1) not in {b"\n", b"\r"}:
-                    f.write("\n")
-        f.write(f"ACTIVATE_SCRIPT={activate_script_path}\n")
+    write_dotenv_key(dotenv_path, "ACTIVATE_SCRIPT", activate_script_path)
     cli_ok("ACTIVATE_SCRIPT saved.")
 
 def identify_venv_python_executable(venv_path):
@@ -454,13 +485,7 @@ def add_python_executable_to_dotenv(venv_path):
     python_executable_path = identify_venv_python_executable(venv_path)
     dotenv_path = os.path.join(locate_dir(), ".env")
     cli_step("Writing PYTHON_EXECUTABLE to .env")
-    with open(dotenv_path, "a") as f:
-        if os.path.exists(dotenv_path) and os.path.getsize(dotenv_path) > 0:
-            with open(dotenv_path, "rb") as existing_file:
-                existing_file.seek(-1, os.SEEK_END)
-                if existing_file.read(1) not in {b"\n", b"\r"}:
-                    f.write("\n")
-        f.write(f"PYTHON_EXECUTABLE={python_executable_path}\n")
+    write_dotenv_key(dotenv_path, "PYTHON_EXECUTABLE", python_executable_path)
     cli_ok("PYTHON_EXECUTABLE saved.")
 
 def venv_handling():
@@ -478,10 +503,14 @@ def check_and_install_dotenv():
     """
     Checks if the python-dotenv package is installed, and installs it if not.
     """
-    try:
-        import dotenv # pyright: ignore[reportMissingImports]
+    check = subprocess.run(
+        [get_local_venv_python_executable(), "-c", "import dotenv"],
+        capture_output=True,
+        text=True,
+    )
+    if check.returncode == 0:
         cli_ok("python-dotenv is already installed.")
-    except ImportError:
+    else:
         cli_warn("python-dotenv is not installed. Installing now.")
         install_dotenv()
 
@@ -493,17 +522,23 @@ def installation_handling():
     if check_requirements_txt_exists():
         install_packages_from_requirements()
 
+    attempted = set()
     missing_result = package_missing()
     while missing_result[0]:
         missing_package = missing_result[1]
-        if missing_package:
-            cli_step(f"Resolving missing dependency: {missing_package}")
-            install_package_with_user_retry(missing_package)
-        else:
-            break
+        if missing_package in attempted:
+            cli_error(f"{stylize(missing_package, CYAN, bold=True)} is still missing after an install attempt. Stopping.")
+            return False
+        attempted.add(missing_package)
+        cli_step(f"Resolving missing dependency: {missing_package}")
+        install_package_with_user_retry(missing_package, get_local_venv_python_executable())
         missing_result = package_missing()
 
+    if missing_result[0] is None:
+        cli_error("main.py failed; see the output above.")
+        return False
     cli_ok("Package installation phase complete.")
+    return True
 
 
 def main():
@@ -514,10 +549,14 @@ def main():
     cli_step("Starting setup")
     venv_handling()
     check_and_install_dotenv()
-    installation_handling()
+    if not installation_handling():
+        cli_error("Setup did not finish. Fix the package above, then run the installer again.")
+        print("=" * 60 + "\n")
+        return 1
     cli_ok("Setup finished successfully.")
     print("=" * 60 + "\n")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
