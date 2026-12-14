@@ -160,11 +160,16 @@ def is_package_not_found_output(output_text):
     )
 
 
+def running_in_ci():
+    """True on CI services (GitHub Actions, GitLab, ... set CI), where nobody can answer."""
+    return os.getenv("CI", "").strip().lower() not in ("", "0", "false", "no")
+
+
 def prompt_for_package_name(failed_name):
-    """Ask for a pip package name. Returns None when nobody can answer (no terminal)."""
+    """Ask for a pip package name. Returns None when nobody can answer (CI, closed input)."""
     normalized_name = normalize_package_name(failed_name)
-    if not sys.stdin or not sys.stdin.isatty():
-        cli_error(f"Unable to resolve {failed_name}, and there is no terminal to ask for a package name.")
+    if running_in_ci():
+        cli_error(f"Unable to resolve {failed_name}; not asking for a package name in CI.")
         return None
     print(stylize(f"[INPUT] Unable to resolve {failed_name}", YELLOW, bold=True))
     print(stylize(f"[INPUT] Suggested pip package: {normalized_name}", CYAN, bold=True))
@@ -172,6 +177,8 @@ def prompt_for_package_name(failed_name):
     try:
         user_value = input("Package name: ").strip()
     except EOFError:
+        print()
+        cli_error(f"Unable to resolve {failed_name}, and no answer could be read.")
         return None
     if user_value:
         return user_value
@@ -318,40 +325,48 @@ def install_packages_from_requirements():
 
 def try_run():
     """
-    Attempts running main.py and recognizes Exceptions. If "module not found" is raised, it returns the name of package
+    Runs main.py to validate the setup. Returns ("ok", None), ("missing", module name)
+    when a module is missing, or ("error", None) when main.py fails for another reason.
+    Without a main.py there is nothing to validate: ("ok", None).
     """
+    if not os.path.exists("main.py"):
+        cli_warn("No main.py in this folder; skipping the validation run.")
+        return "ok", None
     try:
         cli_step("Validating project by running main.py")
         result = subprocess.run([get_local_venv_python_executable(), "main.py"], capture_output=True, text=True)
 
         if result.returncode == 0:
             cli_ok("main.py completed successfully.")
-            return None
+            return "ok", None
 
         combined_output = (result.stdout or "") + "\n" + (result.stderr or "")
         package_name = parse_missing_module_from_output(combined_output)
 
         if package_name:
             cli_warn(f"Missing module detected: {package_name}")
-            return package_name
+            return "missing", package_name
 
         cli_error("Error occurred while running main.py")
         if result.stdout:
             print(result.stdout)
         if result.stderr:
             print(result.stderr)
+        return "error", None
     except Exception as e:
         cli_error(f"Unexpected error occurred: {e}")
-        return None
+        return "error", None
 
 def package_missing():
     """
-    Checks if any package is missing by attempting to run main.py.
-    If a package is missing, it returns the name of the missing package.
+    Runs main.py. Returns (True, module) if a module is missing, (False, None) if
+    main.py ran, and (None, None) if main.py failed for another reason.
     """
-    missing_package = try_run()
-    if missing_package:
+    status, missing_package = try_run()
+    if status == "missing":
         return True, missing_package
+    if status == "error":
+        return None, None
     return False, None
 
 def install_dotenv():
@@ -397,11 +412,13 @@ def write_dotenv_key(dotenv_path, key, value):
     """Set KEY=value in the .env file: replace an existing KEY line, keep every other line."""
     lines = []
     if os.path.exists(dotenv_path):
-        with open(dotenv_path, "r", encoding="utf-8") as existing_file:
+        # surrogateescape: lines written by older versions in the Windows code page
+        # (e.g. cp1254) are kept byte-for-byte instead of crashing the decode
+        with open(dotenv_path, "r", encoding="utf-8", errors="surrogateescape") as existing_file:
             lines = existing_file.read().splitlines()
     kept = [line for line in lines if not line.startswith(f"{key}=")]
     kept.append(f"{key}={value}")
-    with open(dotenv_path, "w", encoding="utf-8") as f:
+    with open(dotenv_path, "w", encoding="utf-8", errors="surrogateescape") as f:
         f.write("\n".join(kept) + "\n")
 
 
@@ -517,6 +534,9 @@ def installation_handling():
         install_package_with_user_retry(missing_package, get_local_venv_python_executable())
         missing_result = package_missing()
 
+    if missing_result[0] is None:
+        cli_error("main.py failed; see the output above.")
+        return False
     cli_ok("Package installation phase complete.")
     return True
 
